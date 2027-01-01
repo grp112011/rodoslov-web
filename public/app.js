@@ -949,69 +949,12 @@ function updateNodeHighlight() {
 
 // ---------- Rendering: sidebar list ----------
 function renderPeopleList() {
-  const listEl = document.getElementById('peopleList');
   const metaEl = document.getElementById('searchMeta');
-  const people = (state.data?.people || []).slice();
+  if (!metaEl) return;
+  const people = state.data?.people || [];
   const q = state.query.trim().toLowerCase();
-
-  let filtered = people.filter(p => {
-    if (!q) return true;
-    const hay = personDisplayName(p).toLowerCase();
-    return hay.includes(q);
-  });
-
-  filtered.sort((a, b) => {
-    if (state.sort === 'birth') {
-      const ya = getBirthYear(a.id);
-      const yb = getBirthYear(b.id);
-      if (ya !== null && yb !== null && ya !== yb) return ya - yb;
-      if (ya !== null && yb === null) return -1;
-      if (ya === null && yb !== null) return 1;
-    }
-    const na = personDisplayName(a).toLowerCase();
-    const nb = personDisplayName(b).toLowerCase();
-    if (na < nb) return -1;
-    if (na > nb) return 1;
-    return 0;
-  });
-
-  if (q) {
-    metaEl.textContent = `Найдено: ${filtered.length} из ${people.length}`;
-  } else {
-    metaEl.textContent = '';
-  }
-
-  if (filtered.length === 0) {
-    listEl.innerHTML = `<div class="empty-hint">Никого не найдено. Попробуйте другой запрос.</div>`;
-    return;
-  }
-
-  listEl.innerHTML = filtered.map(p => {
-    const active = p.id === state.selectedId ? 'active' : '';
-    const years = yearsLabel(p.id);
-    const meta = years ? years : sexLabel(p.sex);
-    return `
-      <button class="person-item ${active}" data-id="${esc(p.id)}">
-        <span class="person-avatar ${sexClass(p.sex)}" aria-hidden="true">${esc(initials(p))}</span>
-        <span class="person-item-body">
-          <span class="person-item-name">${esc(personDisplayName(p))}</span>
-          <span class="person-item-meta">${esc(meta)}</span>
-        </span>
-      </button>
-    `;
-  }).join('');
-
-  listEl.querySelectorAll('.person-item').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const id = btn.dataset.id;
-      selectPerson(id, { scrollTree: true, fromList: true, openModal: true });
-    });
-  });
-}
-
-function scrollSelectedIntoListView() {
-  const el = document.querySelector('.person-item.active');
-  if (el) el.scrollIntoView({ block: 'nearest' });
+  const count = q ? people.filter(p => personDisplayName(p).toLowerCase().includes(q)).length : 0;
+  metaEl.textContent = q ? `Найдено: ${count} из ${people.length}` : '';
 }
 
 // ---------- Rendering: details ----------
@@ -1341,7 +1284,6 @@ function selectPerson(id, opts = {}) {
   state.selectedId = id;
   updateNodeHighlight();
   renderPeopleList();
-  if (opts.scrollList) scrollSelectedIntoListView();
   renderDetails();
   if (state.view === 'list') renderListView();
 
@@ -1486,18 +1428,6 @@ function setupPanZoom() {
 }
 
 function setupControls() {
-  document.getElementById('zoomIn').addEventListener('click', () => {
-    const vp = document.getElementById('treeViewport');
-    const r = vp.getBoundingClientRect();
-    zoomAt(r.left + r.width / 2, r.top + r.height / 2, 1.18);
-  });
-  document.getElementById('zoomOut').addEventListener('click', () => {
-    const vp = document.getElementById('treeViewport');
-    const r = vp.getBoundingClientRect();
-    zoomAt(r.left + r.width / 2, r.top + r.height / 2, 0.84);
-  });
-  document.getElementById('fitBtn').addEventListener('click', fitToView);
-
   // Search
   const search = document.getElementById('searchInput');
   let t = null;
@@ -1527,20 +1457,11 @@ function setupControls() {
       const tag = (document.activeElement && document.activeElement.tagName) || '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
       e.preventDefault();
+      openSidebar();
       search.focus();
     }
   });
 
-  // Sort toggle
-  document.getElementById('sortToggle').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-sort]');
-    if (!btn) return;
-    const sort = btn.getAttribute('data-sort');
-    if (!sort || sort === state.sort) return;
-    state.sort = sort;
-    document.querySelectorAll('#sortToggle .seg').forEach(b => b.classList.toggle('active', b.getAttribute('data-sort') === sort));
-    renderPeopleList();
-  });
 
   // View toggle
   document.getElementById('viewToggle').addEventListener('click', (e) => {
@@ -1549,6 +1470,7 @@ function setupControls() {
     const view = btn.getAttribute('data-view');
     if (!view) return;
     setView(view);
+    closeSidebar();
   });
 
   // Person modal
@@ -1596,6 +1518,17 @@ function setupControls() {
   const overlay = document.getElementById('mobileOverlay');
   menuBtn.addEventListener('click', openSidebar);
   overlay.addEventListener('click', closeSidebar);
+  const closeBtn = document.getElementById('sidebarClose');
+  if (closeBtn) closeBtn.addEventListener('click', closeSidebar);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const sidebar = document.querySelector('.sidebar');
+      const anyModalOpen = !document.getElementById('personModal').hidden || !document.getElementById('authModal').hidden || !document.getElementById('editModal').hidden;
+      if (sidebar && sidebar.classList.contains('open') && !anyModalOpen) {
+        closeSidebar();
+      }
+    }
+  });
   window.addEventListener('resize', () => {
     // re-fit on major layout changes? keep position, but ensure visible
     syncZoomLabel();
@@ -2025,8 +1958,6 @@ function pluralUnions(n) {
 
 
 function showError(message) {
-  const listEl = document.getElementById('peopleList');
-  listEl.innerHTML = `<div class="empty-hint" style="color:#8A4A48;">Не удалось загрузить данные.<br><span style="color:#6F6A68;">${esc(message)}</span></div>`;
   document.getElementById('statsLine').textContent = 'Ошибка загрузки';
   const empty = document.getElementById('treeEmpty');
   empty.hidden = false;
