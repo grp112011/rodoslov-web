@@ -12,9 +12,8 @@ const PORT = Number(process.env.PORT) || 3000;
 
 // --- Auth config (pre-baked; no plaintext password in code) ---
 const ADMIN_LOGIN = 'admin';
-// password: qwert135  (change by regenerating salt+hash with scrypt)
-const ADMIN_SALT = 'c3c8faf29c497dd3b32a0187b56af7e3';
-const ADMIN_HASH = '98f6a8b8dae3993c05f6c0d1d8ddebd2bb89a03a83806e74f22e8fb6c50922e0bec62246cf94191e8e580d93aea1cfa7981dbada0c5048919bc25e7040bbb2bb';
+const ADMIN_SALT = '97eae589a8d4aee7d4e059790659a27a';
+const ADMIN_HASH = '6af48642577ec43c8e97912f48bde943b21c16182ca9c58140f8ea438d6ffa6661a214efc3a190b66a19995119518f0b6f42010d073c6627de616c6f67e27999';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 const SESSION_SECRET = crypto.randomBytes(32); // ephemeral per server start
 
@@ -483,5 +482,4 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`Rodoslov viewer running at http://localhost:${PORT}`);
   console.log(`Database: ${DB_PATH}`);
-  console.log(`Login: ${ADMIN_LOGIN} / password: qwert135 (change hash in server.mjs)`);
 });
