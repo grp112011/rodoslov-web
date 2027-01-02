@@ -501,41 +501,18 @@ function buildComponents() {
   }
   state.parentUnionByChild = parentUnionByChild;
 
-  // 3. Generation levels via iterative relaxation:
-  //    - spouses share one level (max of their individual depths)
-  //    - children are strictly to the right of their parents
-  const gen = new Map(people.map(p => [p.id, 0]));
-  for (let iter = 0; iter < 40; iter++) {
-    let changed = false;
-    for (const ids of clusterMap.values()) {
-      const maxLevel = Math.max(...ids.map(id => gen.get(id) || 0));
-      for (const id of ids) {
-        if ((gen.get(id) || 0) !== maxLevel) { gen.set(id, maxLevel); changed = true; }
-      }
-    }
-    for (const [cid, u] of parentUnionByChild) {
-      const ps = (u.partners || []).filter(id => pset.has(id));
-      if (!ps.length) continue;
-      const want = Math.max(...ps.map(id => gen.get(id) || 0)) + 1;
-      if ((gen.get(cid) || 0) < want) { gen.set(cid, want); changed = true; }
-    }
-    if (!changed) break;
-  }
-
-  // 4. Build cluster objects
+  // 3. Build cluster objects and cluster parent/child relationships (via parent unions)
   const clusterList = [];
   for (const [key, ids] of clusterMap) {
-    const level = Math.max(...ids.map(id => gen.get(id) || 0));
     clusterList.push({
       key,
       members: ids,
-      level,
+      level: 0,
       unions: unions.filter(u => (u.partners || []).some(id => ids.includes(id))),
     });
   }
   const clusterByKey = new Map(clusterList.map(c => [c.key, c]));
 
-  // Cluster parent relationships (via individual parent unions)
   const parentClustersOf = new Map(clusterList.map(c => [c.key, new Set()]));
   const childClustersOf = new Map(clusterList.map(c => [c.key, new Set()]));
   for (const [cid, u] of parentUnionByChild) {
@@ -548,6 +525,79 @@ function buildComponents() {
         childClustersOf.get(pCluster).add(cCluster);
       }
     }
+  }
+
+  // 4. Generation levels: one genealogical generation = one horizontal row.
+  //    Anchored by descendant depth (longest chain down to the youngest leaves) so
+  //    branches with different numbers of recorded ancestors still align with their
+  //    true contemporaries; spouses share a cluster level and siblings stay together.
+  const clusterKeys = clusterList.map(c => c.key);
+  const indegree = new Map(clusterKeys.map(k => [k, parentClustersOf.get(k).size]));
+  const queue = clusterKeys.filter(k => indegree.get(k) === 0);
+  const topo = [];
+  const inTopo = new Set();
+  while (queue.length) {
+    const k = queue.shift();
+    if (inTopo.has(k)) continue;
+    inTopo.add(k);
+    topo.push(k);
+    for (const ck of childClustersOf.get(k)) {
+      indegree.set(ck, indegree.get(ck) - 1);
+      if (indegree.get(ck) === 0) queue.push(ck);
+    }
+  }
+  for (const k of clusterKeys) {
+    if (!inTopo.has(k)) { topo.push(k); inTopo.add(k); }
+  }
+  const topoIndex = new Map(topo.map((k, i) => [k, i]));
+
+  // Longest chain of descendants below each cluster (guarded against accidental cycles)
+  const downDepth = new Map();
+  for (let i = topo.length - 1; i >= 0; i--) {
+    const k = topo[i];
+    let best = 0;
+    for (const ck of childClustersOf.get(k)) {
+      if (topoIndex.get(ck) > topoIndex.get(k)) best = Math.max(best, (downDepth.get(ck) || 0) + 1);
+    }
+    downDepth.set(k, best);
+  }
+  const maxDown = Math.max(0, ...downDepth.values());
+  const rawLevel = new Map(clusterKeys.map(k => [k, maxDown - downDepth.get(k)]));
+
+  // Children of the same parent union belong on one level (the highest row required
+  // by any sibling, so descendants of child-bearing siblings still fit below).
+  const siblingsByUnion = new Map();
+  for (const [cid, u] of parentUnionByChild) {
+    const ck = clusterOf.get(cid);
+    if (!ck) continue;
+    if (!siblingsByUnion.has(u)) siblingsByUnion.set(u, new Set());
+    siblingsByUnion.get(u).add(ck);
+  }
+  for (const keys of siblingsByUnion.values()) {
+    const shared = Math.min(...[...keys].map(k => rawLevel.get(k)));
+    for (const k of keys) rawLevel.set(k, shared);
+  }
+
+  // Completely isolated people (no parents and no children) stay on the top row.
+  for (const k of clusterKeys) {
+    if (parentClustersOf.get(k).size === 0 && childClustersOf.get(k).size === 0) rawLevel.set(k, 0);
+  }
+
+  // Guarantee every parent cluster is strictly above its child clusters.
+  for (const k of topo) {
+    let lv = rawLevel.get(k);
+    for (const pk of parentClustersOf.get(k)) lv = Math.max(lv, (rawLevel.get(pk) || 0) + 1);
+    rawLevel.set(k, lv);
+  }
+
+  // Compact levels so there are no empty rows, then map back to individual people.
+  const sortedLevels = [...new Set(rawLevel.values())].sort((a, b) => a - b);
+  const compactLevel = new Map(sortedLevels.map((lv, i) => [lv, i]));
+  const gen = new Map();
+  for (const c of clusterList) {
+    const lv = compactLevel.get(rawLevel.get(c.key)) ?? 0;
+    c.level = lv;
+    for (const pid of c.members) gen.set(pid, lv);
   }
 
   // 5. Column assignment & vertical ordering (barycenter heuristic, multiple sweeps)
