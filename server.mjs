@@ -4,11 +4,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import os from 'node:os';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DB_PATH = path.join(__dirname, 'data', 'rodoslov.db');
 // Allow overriding DB location on hosting (e.g. a writable/persistent directory).
-const DB_PATH = process.env.DB_PATH
+// If the requested path is not writable by the process, DB_PATH is updated to the actual working file.
+let DB_PATH = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
   : (process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR, 'rodoslov.db') : DEFAULT_DB_PATH);
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -108,85 +110,35 @@ function requireAuth(req, res) {
 // --- DB helpers ---
 let db = null;
 let dbReadOnly = false;
+let dbLocationKind = 'default';
 
 function emptyState() {
   return { people: [], events: [], unions: [], media: [], placeCoords: {} };
 }
 
-function ensureSchema(conn) {
-  conn.exec('PRAGMA busy_timeout = 5000;');
-
-  const tbl = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_state'").get();
-  if (!tbl) {
-    conn.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)');
-  }
-  const row = conn.prepare("SELECT value FROM app_state WHERE key = 'current'").get();
-  if (!row) {
-    conn.prepare("INSERT INTO app_state (key, value) VALUES ('current', ?)").run(JSON.stringify(emptyState()));
-  }
-
-  // Rollback journal (DELETE) avoids WAL shared-memory (-shm) files, which often fail
-  // on hosting network filesystems or with mixed file ownership. Best-effort here;
-  // if locked or read-only sidecar files block it, saveData/self-heal will handle it.
-  try {
-    conn.exec('PRAGMA journal_mode = DELETE;');
-  } catch (e) {
-    console.warn(`journal_mode=DELETE пока недоступен (${e.message}); будет использовано восстановление при записи.`);
-  }
+function normalizeState(data) {
+  const d = data && typeof data === 'object' ? data : {};
+  return {
+    people: Array.isArray(d.people) ? d.people : [],
+    events: Array.isArray(d.events) ? d.events : [],
+    unions: Array.isArray(d.unions) ? d.unions : [],
+    media: Array.isArray(d.media) ? d.media : [],
+    placeCoords: d.placeCoords && typeof d.placeCoords === 'object' ? d.placeCoords : {},
+  };
 }
 
-function openDatabase() {
-  if (db) return db;
-
-  const dbDir = path.dirname(DB_PATH);
-  fs.mkdirSync(dbDir, { recursive: true });
-
-  // If DB_PATH points to an empty persistent volume on hosting, seed it from the bundled DB.
-  if (!fs.existsSync(DB_PATH) && DB_PATH !== DEFAULT_DB_PATH && fs.existsSync(DEFAULT_DB_PATH)) {
-    fs.copyFileSync(DEFAULT_DB_PATH, DB_PATH);
-  }
-
-  try {
-    const conn = new DatabaseSync(DB_PATH);
-    try {
-      conn.exec('PRAGMA busy_timeout = 5000;');
-      ensureSchema(conn);
-      db = conn;
-      dbReadOnly = false;
-      return db;
-    } catch (e) {
-      try { conn.close(); } catch {}
-      throw e;
-    }
-  } catch (e) {
-    logDbDiagnostics('База недоступна для записи при открытии (пробуем только чтение)', e);
-  }
-
-  // Fallback: strict read-only connection so the tree remains viewable on read-only filesystems.
-  const ro = new DatabaseSync(DB_PATH, { readOnly: true });
-  ro.exec('PRAGMA busy_timeout = 5000;');
-  const row = ro.prepare("SELECT value FROM app_state WHERE key = 'current'").get();
-  if (!row) {
-    ro.close();
-    throw new Error("Нет записи 'current' в app_state");
-  }
-  db = ro;
-  dbReadOnly = true;
-  return db;
+function tryChmod(p, mode) {
+  try { fs.chmodSync(p, mode); } catch {}
 }
 
-function getDb() {
-  return openDatabase();
-}
-
-process.on('exit', () => {
-  try { if (db) db.close(); } catch {}
-});
-
-function logDbDiagnostics(contextMessage, e) {
-  const dbDir = path.dirname(DB_PATH);
-  const lines = [`${contextMessage}: ${String(e && e.message || e)}`, `  process uid=${process.getuid ? process.getuid() : '?'} gid=${process.getgid ? process.getgid() : '?'}`];
-  for (const p of [DB_PATH, dbDir]) {
+function logDbDiagnostics(contextMessage, e, targetPath = DB_PATH) {
+  const dbDir = path.dirname(targetPath);
+  const lines = [
+    `${contextMessage}: ${String(e && e.message || e)}`,
+    `  process uid=${process.getuid ? process.getuid() : '?'} gid=${process.getgid ? process.getgid() : '?'}`,
+    `  active DB_PATH=${DB_PATH} (${dbLocationKind}), dbReadOnly=${dbReadOnly}`,
+  ];
+  for (const p of [targetPath, dbDir, __dirname]) {
     try {
       const st = fs.statSync(p);
       let writable = false;
@@ -197,113 +149,346 @@ function logDbDiagnostics(contextMessage, e) {
     }
   }
   for (const suffix of ['-wal', '-shm', '-journal']) {
-    const p = DB_PATH + suffix;
+    const p = targetPath + suffix;
     if (fs.existsSync(p)) {
       try {
         const st = fs.statSync(p);
-        lines.push(`  ${p}: mode=${(st.mode & 0o7777).toString(8)}, uid=${st.uid}, gid=${st.gid}`);
+        lines.push(`  ${p}: size=${st.size}, mode=${(st.mode & 0o7777).toString(8)}, uid=${st.uid}, gid=${st.gid}`);
       } catch {}
     }
   }
   console.error(lines.join('\n'));
 }
 
-// Rebuild the DB file into a clean rollback-journal database in the same directory.
-// Fixes read-only -wal/-shm leftovers from other users and clears hot journals, preserving
-// all rows readable through the current connection. Requires write access to the directory.
-function rebuildDatabaseFile() {
-  const dbDir = path.dirname(DB_PATH);
-  fs.accessSync(dbDir, fs.constants.W_OK);
-
-  const d = getDb();
-  const allRows = d.prepare('SELECT key, value FROM app_state').all();
-
-  const tmpPath = path.join(dbDir, `.rodoslov-rebuild-${process.pid}-${Date.now()}.db`);
+// Real filesystem write check: SQLite needs to create/write/remove journal files in the DB directory.
+function canWriteInDir(dir) {
   try {
-    const fresh = new DatabaseSync(tmpPath);
-    try {
-      fresh.exec('PRAGMA journal_mode = DELETE;');
-      fresh.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)');
-      const ins = fresh.prepare('INSERT INTO app_state (key, value) VALUES (?, ?)');
-      if (allRows.length) {
-        for (const r of allRows) ins.run(r.key, r.value);
-      } else {
-        ins.run('current', JSON.stringify(emptyState()));
+    const existedBefore = fs.existsSync(dir);
+    fs.mkdirSync(dir, { recursive: true });
+    // Only relax permissions on directories we create ourselves (e.g. storage/).
+    if (!existedBefore) tryChmod(dir, 0o777);
+    const probe = path.join(dir, `.wprobe-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    fs.writeFileSync(probe, 'ok', { mode: 0o666 });
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Reads all app_state rows from a DB file, working around read-only folders, foreign ownership
+// and missing/unwritable WAL shared-memory (-shm) files.
+function readRowsFromDbFile(filePath) {
+  if (!filePath || !fs.existsSync(filePath)) return [];
+  if (fs.statSync(filePath).size === 0) return [];
+
+  const mapRows = rows => rows.map(r => ({ key: String(r.key), value: String(r.value) }));
+  const readAll = conn => {
+    const tbl = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_state'").get();
+    if (!tbl) return [];
+    return mapRows(conn.prepare('SELECT key, value FROM app_state').all());
+  };
+
+  // 1. If a non-empty WAL exists, replay it on a private writable copy so rows in -wal are not lost.
+  const walPath = filePath + '-wal';
+  try {
+    if (fs.existsSync(walPath) && fs.statSync(walPath).size > 0) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rodoslov-wal-'));
+      try {
+        const tmpDb = path.join(tmpDir, 'snapshot.db');
+        fs.writeFileSync(tmpDb, fs.readFileSync(filePath), { mode: 0o666 });
+        fs.writeFileSync(tmpDb + '-wal', fs.readFileSync(walPath), { mode: 0o666 });
+        const snap = new DatabaseSync(tmpDb);
+        try {
+          snap.exec('PRAGMA journal_mode = DELETE;');
+          return readAll(snap);
+        } finally {
+          snap.close();
+        }
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
       }
+    }
+  } catch (e) {
+    console.warn(`Не удалось воспроизвести -wal на временной копии (${e.message}); читаем основной файл.`);
+  }
+
+  // 2. Standard read-only connection (works for DELETE journal mode or accessible -shm).
+  try {
+    const ro = new DatabaseSync(filePath, { readOnly: true });
+    try {
+      ro.exec('PRAGMA busy_timeout = 1000;');
+      return readAll(ro);
     } finally {
-      fresh.close();
+      ro.close();
     }
+  } catch {}
 
-    try { if (db) db.close(); } catch {}
-    db = null;
-    dbReadOnly = false;
+  // 3. Read raw bytes into :memory: — never touches -shm/-wal or directory write permissions.
+  const buf = fs.readFileSync(filePath);
+  if (buf.length < 100 || buf.subarray(0, 15).toString('latin1') !== 'SQLite format 3') {
+    throw new Error(`Файл ${filePath} не является базой SQLite`);
+  }
+  if (buf[18] === 2) buf[18] = 1; // file format write version: WAL -> legacy rollback
+  if (buf[19] === 2) buf[19] = 1; // file format read version: WAL -> legacy rollback
+  const mem = new DatabaseSync(':memory:');
+  try {
+    mem.deserialize(buf);
+    return readAll(mem);
+  } finally {
+    mem.close();
+  }
+}
 
-    // Remove sidecar files (unlink depends on directory write permission, not file permission).
+function writeFreshDbFile(filePath, rows) {
+  const fresh = new DatabaseSync(filePath);
+  try {
+    fresh.exec('PRAGMA journal_mode = DELETE;');
+    fresh.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)');
+    const ins = fresh.prepare('INSERT INTO app_state (key, value) VALUES (?, ?)');
+    if (rows && rows.length) {
+      for (const r of rows) ins.run(String(r.key), String(r.value));
+    } else {
+      ins.run('current', JSON.stringify(emptyState()));
+    }
+  } finally {
+    fresh.close();
+  }
+  tryChmod(filePath, 0o666);
+}
+
+function testWriteTxOn(conn) {
+  conn.exec('BEGIN IMMEDIATE');
+  try {
+    conn.exec("UPDATE app_state SET value = value WHERE 0");
+    conn.exec('COMMIT');
+    return true;
+  } catch (e) {
+    try { conn.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+}
+
+function openRwVerified(filePath) {
+  const conn = new DatabaseSync(filePath);
+  try {
+    conn.exec('PRAGMA busy_timeout = 5000;');
+    const tbl = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_state'").get();
+    if (!tbl) {
+      conn.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)');
+    }
+    // Rollback journal (DELETE) avoids -shm / shared memory, which fails on many hosting filesystems.
+    try {
+      conn.exec('PRAGMA journal_mode = DELETE;');
+    } catch {
+      // Another process may still hold WAL open; testWriteTxOn below decides if writes actually work.
+    }
+    testWriteTxOn(conn);
+    return conn;
+  } catch (e) {
+    try { conn.close(); } catch {}
+    throw e;
+  }
+}
+
+// Opens filePath read-write with verified write transaction. If the file itself is read-only or owned
+// by another user but its directory is writable by us, atomically replaces the file with a clean copy
+// containing all previously readable rows (or seed rows for a brand-new file).
+function openWritableAt(filePath, getSeedRows) {
+  const dir = path.dirname(filePath);
+  if (!canWriteInDir(dir)) {
+    throw new Error(`Папка ${dir} недоступна для записи процессу Node.js`);
+  }
+
+  let existed = false;
+  try { existed = fs.existsSync(filePath) && fs.statSync(filePath).size > 0; } catch {}
+
+  try {
+    const conn = openRwVerified(filePath);
+    if (!existed) {
+      const seed = getSeedRows ? getSeedRows() : [];
+      if (seed.length) {
+        try {
+          const ins = conn.prepare('INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)');
+          for (const r of seed) ins.run(String(r.key), String(r.value));
+        } catch (e) {
+          console.warn(`Не удалось перенести начальные данные в ${filePath}: ${e.message}`);
+        }
+      }
+    }
+    tryChmod(filePath, 0o666);
+    return conn;
+  } catch {
+    // Direct open/write failed — rebuild and rename into place using directory write permission.
+  }
+
+  const rows = existed ? readRowsFromDbFile(filePath) : (getSeedRows ? getSeedRows() : []);
+  const tmpPath = path.join(dir, `.rodoslov-new-${process.pid}-${crypto.randomBytes(4).toString('hex')}.db`);
+  try {
+    writeFreshDbFile(tmpPath, rows);
     for (const suffix of ['-wal', '-shm', '-journal']) {
-      try { fs.rmSync(DB_PATH + suffix, { force: true }); } catch {}
+      try { fs.rmSync(filePath + suffix, { force: true }); } catch {}
     }
-    fs.renameSync(tmpPath, DB_PATH);
+    fs.renameSync(tmpPath, filePath);
   } finally {
     try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
   }
 
-  openDatabase();
+  const conn = openRwVerified(filePath);
+  tryChmod(filePath, 0o666);
+  return conn;
 }
+
+function getCandidateDbPaths() {
+  const list = [];
+  const seen = new Set();
+  const add = (p, kind) => {
+    if (!p) return;
+    const r = path.resolve(p);
+    if (!seen.has(r)) { seen.add(r); list.push({ path: r, kind }); }
+  };
+
+  if (process.env.DB_PATH) add(process.env.DB_PATH, 'custom');
+  else if (process.env.DATA_DIR) add(path.join(process.env.DATA_DIR, 'rodoslov.db'), 'custom');
+
+  // Live DB created by an earlier run on this host: prefer it over the bundled git DB so restarts never lose edits.
+  const localStorageDb = path.join(__dirname, 'storage', 'rodoslov.db');
+  if (fs.existsSync(localStorageDb)) add(localStorageDb, 'storage');
+
+  add(DEFAULT_DB_PATH, 'default');
+
+  add(localStorageDb, 'storage');
+  if (path.resolve(process.cwd()) !== path.resolve(__dirname)) {
+    add(path.join(process.cwd(), 'storage', 'rodoslov.db'), 'storage');
+  }
+  if (fs.existsSync('/app')) add(path.join('/app', 'storage', 'rodoslov.db'), 'storage');
+  add(path.join(os.tmpdir(), 'rodoslov-storage', 'rodoslov.db'), 'tmp-storage');
+
+  return list;
+}
+
+function getSeedRowsFromBundled(excludePath) {
+  if (fs.existsSync(DEFAULT_DB_PATH) && path.resolve(DEFAULT_DB_PATH) !== path.resolve(excludePath)) {
+    try { return readRowsFromDbFile(DEFAULT_DB_PATH); } catch {}
+  }
+  return [];
+}
+
+function openDatabase(forceReopen = false) {
+  if (db && !forceReopen) return db;
+  if (db) {
+    try { db.close(); } catch {}
+    db = null;
+  }
+  dbReadOnly = false;
+
+  const candidates = getCandidateDbPaths();
+  const errors = [];
+  for (const cand of candidates) {
+    try {
+      const conn = openWritableAt(cand.path, () => getSeedRowsFromBundled(cand.path));
+      db = conn;
+      dbReadOnly = false;
+      DB_PATH = cand.path;
+      dbLocationKind = cand.kind;
+      if (cand.kind === 'tmp-storage') {
+        console.warn(`ВНИМАНИЕ: БД размещена во временной папке ${cand.path} (/tmp на хостинге очищается и ограничена 32 МБ). Задайте DB_PATH в постоянную записываемую папку!`);
+      } else if (cand.kind !== 'default' && cand.kind !== 'custom') {
+        console.warn(`Папка data/ недоступна для записи процессу Node.js — рабочая база перенесена в ${cand.path}`);
+      }
+      return db;
+    } catch (e) {
+      errors.push(`  ${cand.path}: ${e.message}`);
+    }
+  }
+
+  // All writable locations failed: serve an in-memory snapshot so the tree still opens for viewing.
+  for (const cand of candidates) {
+    try {
+      if (!fs.existsSync(cand.path)) continue;
+      const rows = readRowsFromDbFile(cand.path);
+      const mem = new DatabaseSync(':memory:');
+      mem.exec('CREATE TABLE app_state (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)');
+      const ins = mem.prepare('INSERT INTO app_state (key, value) VALUES (?, ?)');
+      if (rows.length) for (const r of rows) ins.run(r.key, r.value);
+      else ins.run('current', JSON.stringify(emptyState()));
+      db = mem;
+      dbReadOnly = true;
+      DB_PATH = cand.path;
+      dbLocationKind = 'readonly-snapshot';
+      logDbDiagnostics('Все пути для записи БД недоступны; дерево открыто в режиме только чтения', new Error(errors.join(' | ')), cand.path);
+      return db;
+    } catch {}
+  }
+
+  throw new Error('Не удалось открыть базу данных ни для записи, ни для чтения:\n' + errors.join('\n'));
+}
+
+function getDb() {
+  return openDatabase(false);
+}
+
+process.on('exit', () => {
+  try { if (db) db.close(); } catch {}
+});
 
 function testWriteTx() {
-  const d = getDb();
-  if (dbReadOnly) return false;
-  d.exec('BEGIN IMMEDIATE');
+  if (dbReadOnly || !db) return false;
   try {
-    d.exec("UPDATE app_state SET value = value WHERE 0");
-  } finally {
-    try { d.exec('ROLLBACK'); } catch {}
-  }
-  return true;
-}
-
-function trySelfHealWrite() {
-  try {
-    rebuildDatabaseFile();
-    testWriteTx();
-    console.log(`База данных автоматически пересобрана в записываемом режиме: ${DB_PATH}`);
+    testWriteTxOn(db);
     return true;
-  } catch (e) {
-    logDbDiagnostics('Автоматическое восстановление записи в БД не удалось', e);
+  } catch {
     return false;
   }
 }
 
 function checkDbWritable() {
+  if (testWriteTx()) return true;
+  // Try to relocate / self-heal to a writable location.
   try {
+    openDatabase(true);
     return testWriteTx();
   } catch (e) {
+    logDbDiagnostics('Проверка записи в БД не прошла', e);
     return false;
   }
 }
 
 function loadData() {
-  const d = getDb();
-  const row = d.prepare("SELECT value FROM app_state WHERE key = 'current'").get();
-  if (!row) throw new Error("No 'current' record in app_state");
-  const data = JSON.parse(row.value);
-  return {
-    people: Array.isArray(data.people) ? data.people : [],
-    events: Array.isArray(data.events) ? data.events : [],
-    unions: Array.isArray(data.unions) ? data.unions : [],
-    media: Array.isArray(data.media) ? data.media : [],
-    placeCoords: data.placeCoords && typeof data.placeCoords === 'object' ? data.placeCoords : {},
-  };
+  try {
+    const d = getDb();
+    const row = d.prepare("SELECT value FROM app_state WHERE key = 'current'").get();
+    if (row) return normalizeState(JSON.parse(row.value));
+  } catch (e) {
+    console.error(`Ошибка чтения из соединения БД (${e.message}); выполняем прямое чтение файла.`);
+  }
+
+  // Last-resort direct read that ignores broken -shm/-wal permissions.
+  const rows = readRowsFromDbFile(DB_PATH);
+  const cur = rows.find(r => r.key === 'current') || rows[0];
+  if (!cur) {
+    // DB is reachable but empty: initialize it.
+    const empty = emptyState();
+    saveData(empty);
+    return empty;
+  }
+  return normalizeState(JSON.parse(cur.value));
 }
 
 function doSave(data) {
-  const d = getDb();
+  if (dbReadOnly || !db) {
+    const err = new Error('База данных открыта в режиме только для чтения');
+    err.status = 503;
+    throw err;
+  }
+  const d = db;
   d.exec('BEGIN IMMEDIATE');
   try {
+    const payload = JSON.stringify(data);
     const stmt = d.prepare("UPDATE app_state SET value = ? WHERE key = 'current'");
-    const info = stmt.run(JSON.stringify(data));
+    const info = stmt.run(payload);
     if (info.changes === 0) {
-      d.prepare("INSERT INTO app_state (key, value) VALUES ('current', ?)").run(JSON.stringify(data));
+      d.prepare("INSERT INTO app_state (key, value) VALUES ('current', ?)").run(payload);
     }
     d.exec('COMMIT');
   } catch (e) {
@@ -317,30 +502,23 @@ function saveData(data) {
     doSave(data);
     return;
   } catch (e1) {
-    const raw1 = String(e1 && e1.message || e1);
-    if (/cannot start a transaction within a transaction/i.test(raw1)) {
-      // Should not happen, but make sure no dangling transaction remains before self-heal.
-      try { getDb().exec('ROLLBACK'); } catch {}
+    logDbDiagnostics('Первая попытка сохранения не удалась, переключаем БД на доступное место', e1);
+    try {
+      // Re-resolve a writable location (rebuilds in place or relocates to ./storage/) and write full state.
+      openDatabase(true);
+      doSave(data);
+      return;
+    } catch (e2) {
+      logDbDiagnostics('Сохранение после переключения пути БД тоже не удалось', e2);
+      const raw = String(e2 && e2.message || e2);
+      const err = new Error(
+        `Серверу недоступна запись в файл базы данных. Рабочее дерево временно открыто только для чтения. ` +
+        `Проверьте права записи на папку приложения (на ACLClouds: папка /app должна быть доступна на запись, проверьте переменную DB_PATH) ` +
+        `или задайте DB_PATH в папку с правами записи. [${raw}]`
+      );
+      err.status = 503;
+      throw err;
     }
-    // If the directory is writable, try rebuilding a clean DB file (fixes read-only -wal/-shm
-    // from another user and read-only files owned by us when the folder allows replacement).
-    if (trySelfHealWrite()) {
-      try {
-        doSave(data);
-        return;
-      } catch (e2) {
-        logDbDiagnostics('Повторное сохранение после пересборки не удалось', e2);
-      }
-    }
-    logDbDiagnostics('Ошибка сохранения данных в SQLite', e1);
-    const raw = String(e1 && e1.message || e1);
-    const isAccess = /readonly|read-only|SQLITE_PERM|SQLITE_CANTOPEN|EACCES|EPERM|access denied|unable to open database file/i.test(raw) || dbReadOnly;
-    const hint = isAccess
-      ? 'Нет прав на запись в базу данных на сервере. Пользователю, под которым запущен Node.js, нужны права записи и в файл rodoslov.db, и в папку с ним (SQLite создаёт там файлы журнала). Также проверьте, нет ли рядом файлов rodoslov.db-wal / rodoslov.db-shm, принадлежащих другому пользователю. Если код на хостинге лежит на диске только для чтения, задайте переменную окружения DB_PATH с путём к базе на записываемом постоянном диске.'
-      : `Ошибка SQLite при записи (${raw}). Проверьте права записи на файл БД и папку с ним или задайте записываемый путь через переменную окружения DB_PATH.`;
-    const err = new Error(`${hint} [${raw}]`);
-    err.status = 503;
-    throw err;
   }
 }
 
@@ -522,7 +700,15 @@ const server = http.createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && pathname === '/api/health') {
       const dbWritable = checkDbWritable();
-      return sendJson(res, 200, { ok: true, dbWritable });
+      let journalMode = null;
+      try { journalMode = db.prepare('PRAGMA journal_mode').get().journal_mode; } catch {}
+      return sendJson(res, 200, {
+        ok: true,
+        dbWritable,
+        dbPath: DB_PATH,
+        storage: dbLocationKind,
+        journalMode,
+      });
     }
 
     // --- Auth ---
@@ -724,11 +910,13 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Rodoslov viewer running at http://localhost:${PORT}`);
-  console.log(`Database: ${DB_PATH}`);
   try {
     getDb();
-    if (!checkDbWritable()) trySelfHealWrite();
-    console.log(`Database writable: ${checkDbWritable()}`);
+    const writable = checkDbWritable();
+    console.log(`Database: ${DB_PATH} (storage=${dbLocationKind}, writable=${writable})`);
+    if (dbLocationKind !== 'default' && dbLocationKind !== 'custom') {
+      console.log(`База размещена по альтернативному пути ${DB_PATH}, чтобы обойти ограничения прав на ${DEFAULT_DB_PATH}.`);
+    }
   } catch (e) {
     logDbDiagnostics('Не удалось открыть базу данных при старте', e);
   }
