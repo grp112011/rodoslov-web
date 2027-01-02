@@ -146,6 +146,29 @@ function normalizeStr(v, maxLen = 500) {
   return s.length > maxLen ? s.slice(0, maxLen) : s;
 }
 
+function normalizePhoto(v) {
+  const s = normalizeStr(v, 500000); // allow data URL (client resizes) but cap size
+  if (!s) return '';
+  if (s.startsWith('data:image/')) {
+    // basic sanity check
+    if (!/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-zA-Z0-9+/=\r\n]+$/.test(s)) {
+      return { error: 'Некорректный формат фото' };
+    }
+    if (s.length > 450000) return { error: 'Фото слишком большое (после сжатия должно быть меньше ~300 КБ)' };
+    return s;
+  }
+  if (s.startsWith('https://') || s.startsWith('http://')) {
+    try {
+      const u = new URL(s);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return { error: 'Некорректный URL фото' };
+      return s;
+    } catch {
+      return { error: 'Некорректный URL фото' };
+    }
+  }
+  return { error: 'Фото должно быть ссылкой (http/https) или загруженным изображением' };
+}
+
 function normalizePersonInput(body) {
   const src = body && typeof body === 'object' ? body : {};
   const sexRaw = normalizeStr(src.sex, 20).toLowerCase();
@@ -165,7 +188,16 @@ function normalizePersonInput(body) {
   if (!name.surname && !name.given && !name.patronymic && !notes) {
     return { error: 'Укажите хотя бы имя или фамилию' };
   }
-  return { value: { sex, names, notes } };
+
+  let photo = '';
+  const photoRaw = src.photo ?? src.photoUrl ?? '';
+  if (photoRaw) {
+    const normalized = normalizePhoto(photoRaw);
+    if (normalized && typeof normalized === 'object' && normalized.error) return { error: normalized.error };
+    photo = normalized;
+  }
+
+  return { value: { sex, names, notes, photo } };
 }
 
 function upsertLifeEvent(events, personId, type, yearStr) {
@@ -350,6 +382,7 @@ const server = http.createServer(async (req, res) => {
         sex: norm.value.sex,
         names: norm.value.names,
         notes: norm.value.notes,
+        photo: norm.value.photo || '',
         createdAt: now,
         updatedAt: now,
       };
@@ -427,6 +460,7 @@ const server = http.createServer(async (req, res) => {
       person.sex = norm.value.sex;
       person.names = norm.value.names;
       person.notes = norm.value.notes;
+      person.photo = norm.value.photo || '';
       person.updatedAt = new Date().toISOString();
 
       const birthRes = upsertLifeEvent(data.events, person.id, 'рождение', body.birthYear);

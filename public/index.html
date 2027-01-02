@@ -185,6 +185,24 @@
               <textarea class="text-input text-area" name="notes" id="pfNotes" rows="3" maxlength="5000" placeholder="Короткая заметка"></textarea>
             </label>
 
+            <div class="form-row">
+              <label class="form-field">
+                <span class="field-label">Фото (URL, необязательно)</span>
+                <input class="text-input" name="photoUrl" id="pfPhotoUrl" type="url" maxlength="2000" placeholder="https://...">
+              </label>
+              <label class="form-field">
+                <span class="field-label">Или загрузить фото</span>
+                <input class="text-input file-input" name="photoFile" id="pfPhotoFile" type="file" accept="image/*">
+              </label>
+            </div>
+            <div class="photo-edit-row">
+              <div class="photo-preview" id="pfPhotoPreview" aria-label="Предпросмотр фото"></div>
+              <div class="photo-edit-actions">
+                <p class="relation-hint" id="pfPhotoHint">Фото будет показано в карточке и на дереве. Загруженное фото сжимается в браузере перед сохранением.</p>
+                <button type="button" class="btn" id="pfPhotoClear">Убрать фото</button>
+              </div>
+            </div>
+
             <div class="form-divider"></div>
             <div id="relationBlock">
               <p class="field-label" style="margin-bottom:2px;">Связь (для нового человека)</p>

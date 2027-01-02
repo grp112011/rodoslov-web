@@ -26,6 +26,7 @@ const state = {
   didDrag: false,
   suppressNextClick: false,
   auth: { authenticated: false, login: null },
+  formPhoto: '',
 };
 
 // ---------- Utilities ----------
@@ -120,6 +121,111 @@ function initials(person) {
   const a = (surname || given || '?').trim()[0] || '?';
   const b = (surname && given ? given.trim()[0] : (surname || given || '').trim()[1]) || '';
   return (a + b).toUpperCase();
+}
+
+function sanitizePhotoUrl(url) {
+  const s = normalizeSpace(url);
+  if (!s) return '';
+  if (s.startsWith('data:image/')) return s;
+  if (s.startsWith('/')) return s;
+  try {
+    const u = new URL(s, window.location.origin);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+  } catch {}
+  return '';
+}
+
+function getPersonPhoto(personOrId) {
+  const person = typeof personOrId === 'string' ? getPerson(personOrId) : personOrId;
+  if (!person) return '';
+  for (const key of ['photoUrl', 'photo', 'avatar', 'portrait', 'image', 'img', 'picture']) {
+    const v = person[key];
+    if (typeof v === 'string') {
+      const safe = sanitizePhotoUrl(v);
+      if (safe) return safe;
+    }
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const safe = sanitizePhotoUrl(v.url || v.src || v.data || v.href || v.path || v.file);
+      if (safe) return safe;
+    }
+  }
+  const mediaRefs = []
+    .concat(Array.isArray(person.media) ? person.media : [])
+    .concat(Array.isArray(person.photos) ? person.photos : [])
+    .concat(Array.isArray(person.images) ? person.images : []);
+  for (const ref of mediaRefs) {
+    if (typeof ref === 'string') {
+      const safe = sanitizePhotoUrl(ref);
+      if (safe) return safe;
+      const media = (state.data?.media || []).find(m => m && m.id === ref);
+      const murl = media ? sanitizePhotoUrl(media.url || media.src || media.data || media.path || media.file || media.href) : '';
+      if (murl) return murl;
+    } else if (ref && typeof ref === 'object') {
+      const safe = sanitizePhotoUrl(ref.url || ref.src || ref.data || ref.path || ref.file || ref.href);
+      if (safe) return safe;
+      if (ref.id) {
+        const media = (state.data?.media || []).find(m => m && m.id === ref.id);
+        const murl = media ? sanitizePhotoUrl(media?.url || media?.src || media?.data || media?.path || media?.file || media?.href) : '';
+        if (murl) return murl;
+      }
+    }
+  }
+  const linked = (state.data?.media || []).find(m => m && (m.personId === person.id || (Array.isArray(m.personIds) && m.personIds.includes(person.id)) || (Array.isArray(m.people) && m.people.includes(person.id))));
+  if (linked) {
+    const safe = sanitizePhotoUrl(linked.url || linked.src || linked.data || linked.path || linked.file || linked.href);
+    if (safe) return safe;
+  }
+  return '';
+}
+
+function avatarHTML(person, extraClass = '', sizeClass = '') {
+  const photo = getPersonPhoto(person);
+  const cls = ['person-avatar', sexClass(person.sex), sizeClass, extraClass, photo ? 'has-photo' : ''].filter(Boolean).join(' ');
+  if (photo) {
+    return `<span class="${cls}" aria-hidden="true"><img class="avatar-img" src="${esc(photo)}" alt="" loading="lazy" data-initials="${esc(initials(person))}"></span>`;
+  }
+  return `<span class="${cls}" aria-hidden="true">${esc(initials(person))}</span>`;
+}
+
+function updatePhotoPreview() {
+  const preview = document.getElementById('pfPhotoPreview');
+  if (!preview) return;
+  const src = sanitizePhotoUrl(state.formPhoto);
+  if (src) {
+    preview.innerHTML = `<img src="${esc(src)}" alt="Предпросмотр" class="preview-img">`;
+  } else {
+    preview.innerHTML = '<span>Фото</span>';
+  }
+}
+
+async function fileToAvatarDataUrl(file, maxSize = 560, quality = 0.84) {
+  return await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        let { width, height } = img;
+        if (!width || !height) { reject(new Error('Пустое изображение')); return; }
+        if (width > maxSize || height > maxSize) {
+          const scale = Math.min(maxSize / width, maxSize / height);
+          width = Math.max(1, Math.round(width * scale));
+          height = Math.max(1, Math.round(height * scale));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = () => reject(new Error('Не удалось открыть изображение'));
+      img.src = reader.result;
+    };
+    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+    reader.readAsDataURL(file);
+  });
 }
 
 function sexLabel(sex) {
@@ -655,11 +761,16 @@ function renderTree() {
     const given = personGivenPatronymic(person);
     const years = yearsLabel(id);
     const color = personLineColor(id);
+    const photo = getPersonPhoto(person);
     node.style.setProperty('--line-color', color);
+    node.classList.toggle('has-photo', !!photo);
     node.innerHTML = `
-      <span class="node-surname">${esc(surname)}</span>
-      <span class="node-given">${esc(given)}</span>
-      <span class="node-years ${years ? '' : 'muted'}">${esc(years || 'Годы неизвестны')}</span>
+      <span class="node-avatar-wrap">${avatarHTML(person, 'node-avatar')}</span>
+      <span class="node-text">
+        <span class="node-surname">${esc(surname)}</span>
+        <span class="node-given">${esc(given)}</span>
+        <span class="node-years ${years ? '' : 'muted'}">${esc(years || 'Годы неизвестны')}</span>
+      </span>
     `;
     node.addEventListener('click', (e) => {
       if (state.suppressNextClick) { state.suppressNextClick = false; return; }
@@ -998,9 +1109,18 @@ function buildPersonDetailHTML(personId) {
     </div>
   ` : `<p class="inline-note">Чтобы редактировать дерево, войдите в систему.</p>`;
 
+  const photoUrl = getPersonPhoto(person);
+  const photoSection = photoUrl ? `
+    <div class="detail-section">
+      <h3 class="section-title">Фотография</h3>
+      <div class="detail-photo-wrap">
+        <img class="detail-photo-img" src="${esc(photoUrl)}" alt="${esc(personDisplayName(person))}" loading="lazy">
+      </div>
+    </div>` : '';
+
   return `
     <div class="detail-header">
-      <div class="detail-avatar ${sexClass(person.sex)}" aria-hidden="true">${esc(initials(person))}</div>
+      ${avatarHTML(person, 'detail-avatar')}
       <div class="detail-header-text">
         <p class="detail-sex">${esc(sexLabel(person.sex))}</p>
         <h2 class="detail-name">${esc(personDisplayName(person))}</h2>
@@ -1008,6 +1128,7 @@ function buildPersonDetailHTML(personId) {
         ${actionsHTML}
       </div>
     </div>
+    ${photoSection}
     <div class="detail-section">
       <h3 class="section-title">События</h3>
       <div class="events-list">${eventsHTML}</div>
@@ -1229,7 +1350,7 @@ function renderListView() {
       const role = describeRole(p.id, comp);
       return `
         <button class="list-person ${active}" data-id="${esc(p.id)}">
-          <span class="person-avatar ${sexClass(p.sex)}" aria-hidden="true">${esc(initials(p))}</span>
+          ${avatarHTML(p)}
           <span class="list-person-body">
             <div class="pname">${esc(personDisplayName(p))}</div>
             <div class="pyears">${esc(years || 'Годы неизвестны')}</div>
@@ -1493,6 +1614,31 @@ function setupControls() {
   document.getElementById('personForm').addEventListener('submit', handlePersonFormSubmit);
   document.getElementById('deletePersonBtn').addEventListener('click', handleDeletePerson);
   document.getElementById('pfRelationMode').addEventListener('change', syncRelationFields);
+  document.getElementById('pfPhotoUrl').addEventListener('input', (e) => {
+    state.formPhoto = e.target.value.trim();
+    updatePhotoPreview();
+  });
+  document.getElementById('pfPhotoFile').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    const err = document.getElementById('editError');
+    if (!file) return;
+    err.textContent = '';
+    try {
+      const dataUrl = await fileToAvatarDataUrl(file);
+      state.formPhoto = dataUrl;
+      document.getElementById('pfPhotoUrl').value = '';
+      updatePhotoPreview();
+    } catch (err2) {
+      err.textContent = err2.message || 'Ошибка обработки фото';
+      e.target.value = '';
+    }
+  });
+  document.getElementById('pfPhotoClear').addEventListener('click', () => {
+    state.formPhoto = '';
+    document.getElementById('pfPhotoUrl').value = '';
+    document.getElementById('pfPhotoFile').value = '';
+    updatePhotoPreview();
+  });
   document.getElementById('pfParent1').addEventListener('change', () => {
     const p1 = document.getElementById('pfParent1');
     const p2 = document.getElementById('pfParent2');
@@ -1761,8 +1907,17 @@ function openEditModal(personId = null) {
     document.getElementById('pfBirthYear').value = getBirthYear(person.id) ?? '';
     document.getElementById('pfDeathYear').value = getDeathYear(person.id) ?? '';
     document.getElementById('pfNotes').value = person.notes || '';
+    state.formPhoto = getPersonPhoto(person);
+    document.getElementById('pfPhotoUrl').value = (person.photoUrl || (typeof person.photo === 'string' ? person.photo : '')) || '';
+    document.getElementById('pfPhotoUrl').value = String(document.getElementById('pfPhotoUrl').value).startsWith('data:') ? '' : document.getElementById('pfPhotoUrl').value;
+    document.getElementById('pfPhotoFile').value = '';
+    updatePhotoPreview();
   } else {
     document.getElementById('pfSex').value = 'unknown';
+    state.formPhoto = '';
+    document.getElementById('pfPhotoUrl').value = '';
+    document.getElementById('pfPhotoFile').value = '';
+    updatePhotoPreview();
     const preselect = state.selectedId || '';
 
     fillPersonSelect(document.getElementById('pfRelatedId'), { includeEmpty: true, emptyLabel: '— Выберите человека —', selectedId: preselect });
@@ -1841,6 +1996,7 @@ async function handlePersonFormSubmit(e) {
     birthYear: String(fd.get('birthYear') || '').trim(),
     deathYear: String(fd.get('deathYear') || '').trim(),
     notes: String(fd.get('notes') || '').trim(),
+    photo: state.formPhoto || '',
   };
   if (!id) {
     payload.relationMode = String(fd.get('relationMode') || '').trim();
@@ -1965,6 +2121,28 @@ function showError(message) {
 }
 
 async function main() {
+  document.addEventListener('error', (e) => {
+    const target = e.target;
+    if (!target || !target.classList) return;
+    if (target.classList.contains('avatar-img')) {
+      const span = target.closest('.person-avatar');
+      if (span) {
+        span.classList.remove('has-photo');
+        span.textContent = target.getAttribute('data-initials') || '?';
+      }
+      return;
+    }
+    if (target.classList.contains('preview-img')) {
+      const preview = document.getElementById('pfPhotoPreview');
+      if (preview) preview.innerHTML = '<span>Недоступно</span>';
+      return;
+    }
+    if (target.classList.contains('detail-photo-img')) {
+      const wrap = target.closest('.detail-photo-wrap');
+      if (wrap) wrap.hidden = true;
+    }
+  }, true);
+
   setupControls();
   setupPanZoom();
   syncZoomLabel();
