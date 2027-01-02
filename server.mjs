@@ -351,6 +351,10 @@ function getCandidateDbPaths() {
   if (process.env.DB_PATH) add(process.env.DB_PATH, 'custom');
   else if (process.env.DATA_DIR) add(path.join(process.env.DATA_DIR, 'rodoslov.db'), 'custom');
 
+  // ACLClouds Web Hosting (Node.js): code is unpacked into a fresh release folder on every deploy,
+  // while /data is the persistent volume shown as root in the panel file manager ("Файлы").
+  if (fs.existsSync('/data')) add('/data/rodoslov.db', 'persistent-data');
+
   // Live DB created by an earlier run on this host: prefer it over the bundled git DB so restarts never lose edits.
   const localStorageDb = path.join(__dirname, 'storage', 'rodoslov.db');
   if (fs.existsSync(localStorageDb)) add(localStorageDb, 'storage');
@@ -374,6 +378,26 @@ function getSeedRowsFromBundled(excludePath) {
   return [];
 }
 
+// Called by openWritableAt only when the target DB file does not exist yet (or is empty).
+function getSeedRowsForTarget(cand) {
+  // First move into /data on ACLClouds: carry over edits already made in the previous container's /tmp DB.
+  if (cand.kind === 'persistent-data') {
+    const prevTmpDb = path.join(os.tmpdir(), 'rodoslov-storage', 'rodoslov.db');
+    if (fs.existsSync(prevTmpDb) && path.resolve(prevTmpDb) !== path.resolve(cand.path)) {
+      try {
+        const rows = readRowsFromDbFile(prevTmpDb);
+        if (rows.some(r => r.key === 'current')) {
+          console.log(`Переносим рабочую базу из временной папки (${prevTmpDb}) в постоянную ${cand.path}.`);
+          return rows;
+        }
+      } catch (e) {
+        console.warn(`Не удалось прочитать предыдущую базу из ${prevTmpDb} (${e.message}), берём данные из репозитория.`);
+      }
+    }
+  }
+  return getSeedRowsFromBundled(cand.path);
+}
+
 function openDatabase(forceReopen = false) {
   if (db && !forceReopen) return db;
   if (db) {
@@ -386,13 +410,15 @@ function openDatabase(forceReopen = false) {
   const errors = [];
   for (const cand of candidates) {
     try {
-      const conn = openWritableAt(cand.path, () => getSeedRowsFromBundled(cand.path));
+      const conn = openWritableAt(cand.path, () => getSeedRowsForTarget(cand));
       db = conn;
       dbReadOnly = false;
       DB_PATH = cand.path;
       dbLocationKind = cand.kind;
       if (cand.kind === 'tmp-storage') {
-        console.warn(`ВНИМАНИЕ: БД размещена во временной папке ${cand.path} (/tmp на хостинге очищается и ограничена 32 МБ). Задайте DB_PATH в постоянную записываемую папку!`);
+        console.warn(`ВНИМАНИЕ: БД размещена во временной папке ${cand.path} (/tmp на хостинге временный и очищается при перезапуске/передеплое). Задайте DB_PATH в постоянную записываемую папку!`);
+      } else if (cand.kind === 'persistent-data') {
+        console.log(`База данных размещена в постоянной папке хостинга: ${cand.path} (видна в файловом менеджере панели в разделе «Файлы»).`);
       } else if (cand.kind !== 'default' && cand.kind !== 'custom') {
         console.warn(`Папка data/ недоступна для записи процессу Node.js — рабочая база перенесена в ${cand.path}`);
       }
@@ -914,7 +940,7 @@ server.listen(PORT, () => {
     getDb();
     const writable = checkDbWritable();
     console.log(`Database: ${DB_PATH} (storage=${dbLocationKind}, writable=${writable})`);
-    if (dbLocationKind !== 'default' && dbLocationKind !== 'custom') {
+    if (dbLocationKind !== 'default' && dbLocationKind !== 'custom' && dbLocationKind !== 'persistent-data') {
       console.log(`База размещена по альтернативному пути ${DB_PATH}, чтобы обойти ограничения прав на ${DEFAULT_DB_PATH}.`);
     }
   } catch (e) {
